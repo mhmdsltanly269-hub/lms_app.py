@@ -1,0 +1,237 @@
+import os
+import pywhatkit
+from flask import Flask, render_template_string, request, redirect, flash, send_from_directory
+from flask_sqlalchemy import SQLAlchemy
+from flask_login import LoginManager, login_user, login_required, logout_user, current_user, UserMixin
+from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.utils import secure_filename
+from datetime import datetime, date
+
+# ---- إعداد التطبيق ----
+app = Flask(__name__)
+app.config['SECRET_KEY'] = 'change-me-please'
+app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///lms_final.db'
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+app.config['UPLOAD_FOLDER'] = 'uploads'
+os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
+
+db = SQLAlchemy(app)
+login_manager = LoginManager(app)
+login_manager.login_view = "login"
+
+# ---- النماذج ----
+class Teacher(UserMixin, db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(64), unique=True)
+    password_hash = db.Column(db.String(256))
+    full_name = db.Column(db.String(120))
+    def set_password(self, pw): self.password_hash = generate_password_hash(pw)
+    def check_password(self, pw): return check_password_hash(self.password_hash, pw)
+
+class Student(UserMixin, db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(64), unique=True)
+    password_hash = db.Column(db.String(256))
+    full_name = db.Column(db.String(120))
+    phone = db.Column(db.String(20))
+    def set_password(self, pw): self.password_hash = generate_password_hash(pw)
+    def check_password(self, pw): return check_password_hash(self.password_hash, pw)
+
+class Content(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    title = db.Column(db.String(120))
+    type = db.Column(db.String(20))  # video, pdf, link
+    filename = db.Column(db.String(256))
+    url = db.Column(db.String(500))
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+class Attendance(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    student_id = db.Column(db.Integer)
+    date = db.Column(db.Date, default=date.today)
+    present = db.Column(db.Boolean, default=True)
+    points = db.Column(db.Float, default=5)
+
+class Grade(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    student_id = db.Column(db.Integer)
+    title = db.Column(db.String(120))
+    score = db.Column(db.Float)
+    total = db.Column(db.Float, default=100.0)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+# ---- Login loader ----
+@login_manager.user_loader
+def load_user(user_id):
+    u = Teacher.query.get(int(user_id))
+    if u: return u
+    return Student.query.get(int(user_id))
+
+# ---- DB init ----
+with app.app_context():
+    db.create_all()
+    if not Teacher.query.filter_by(username="admin").first():
+        t = Teacher(username="admin", full_name="المدرس الرئيسي")
+        t.set_password("1234")
+        db.session.add(t)
+        db.session.commit()
+
+# ---- قالب HTML ----
+BASE_HTML = """
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ title }}</title>
+<style>
+body{font-family:sans-serif;background:#fffde7;margin:0;padding:0;}
+header{background:#ffecb3;padding:1rem;text-align:center;}
+nav a{margin:0 10px;color:#ff6f00;text-decoration:none;font-weight:bold;}
+nav a:hover{color:#ffa000;}
+button{background:#ff6f00;color:white;border:none;padding:0.5rem 1rem;border-radius:5px;}
+button:hover{background:#ffa000;cursor:pointer;}
+section, form{background:#fff9c4;padding:1rem;margin:1rem;border-radius:10px;}
+video, iframe{max-width:100%;height:auto;border-radius:10px;margin-bottom:0.5rem;}
+table, th, td{border:1px solid #ffca28;border-collapse:collapse;padding:0.5rem;}
+</style>
+<script>
+document.addEventListener("DOMContentLoaded", () => {
+    console.log("مرحباً بك في نظام LMS التعليمي!");
+});
+</script>
+</head>
+<body>
+<header>
+<h2>{{ title }}</h2>
+<nav>
+{% if current_user.is_authenticated %}
+{% if current_user.__class__.__name__=="Teacher" %}
+<a href="/add_content">رفع محتوى</a>
+<a href="/view_content">المحتوى</a>
+<a href="/attendance">الحضور</a>
+<a href="/grades">الدرجات</a>
+{% else %}
+<a href="/view_content">المحتوى</a>
+<a href="/my_grades">درجاتي</a>
+<a href="/my_attendance">حضوري</a>
+{% endif %}
+<a href="/logout">خروج</a>
+{% endif %}
+</nav>
+</header>
+<main>{{ body|safe }}</main>
+</body>
+</html>
+"""
+
+# ---- Routes ----
+
+@app.route("/", methods=["GET","POST"])
+def login():
+    if request.method=="POST":
+        uname = request.form.get("username")
+        pw = request.form.get("password")
+        user = Teacher.query.filter_by(username=uname).first() or Student.query.filter_by(username=uname).first()
+        if user and user.check_password(pw):
+            login_user(user)
+            return redirect("/dashboard")
+        else:
+            flash("اسم المستخدم أو كلمة المرور غير صحيحة!")
+    return render_template_string(BASE_HTML, title="تسجيل الدخول", body="""
+    <form method="POST">
+    <input type="text" name="username" placeholder="اسم المستخدم" required>
+    <input type="password" name="password" placeholder="كلمة المرور" required>
+    <button type="submit">دخول</button>
+    </form>
+    """)
+
+@app.route("/dashboard")
+@login_required
+def dashboard():
+    if current_user.__class__.__name__=="Teacher":
+        body = "<h3>لوحة المدرس</h3><p>يمكنك رفع محتوى، متابعة الطلاب، إضافة حضور ودرجات.</p>"
+    else:
+        body = "<h3>لوحة الطالب</h3><p>يمكنك مشاهدة المحتوى، درجاتك، وحضورك.</p>"
+    return render_template_string(BASE_HTML, title="Dashboard", body=body)
+
+@app.route("/logout")
+@login_required
+def logout():
+    logout_user()
+    return redirect("/")
+
+@app.route("/add_content", methods=["GET","POST"])
+@login_required
+def add_content():
+    if current_user.__class__.__name__ != "Teacher":
+        return "غير مسموح"
+    if request.method=="POST":
+        title = request.form.get("title")
+        type_c = request.form.get("type")
+        file = request.files.get("file")
+        url = request.form.get("url")
+        filename = ""
+        if type_c in ["video","pdf"] and file:
+            filename = secure_filename(file.filename)
+            file.save(os.path.join(app.config['UPLOAD_FOLDER'], filename))
+        c = Content(title=title, type=type_c, filename=filename, url=url)
+        db.session.add(c)
+        db.session.commit()
+        flash("تم رفع المحتوى بنجاح!")
+        return redirect("/add_content")
+    return render_template_string(BASE_HTML, title="رفع محتوى", body="""
+    <form method="POST" enctype="multipart/form-data">
+    <input type="text" name="title" placeholder="عنوان المحتوى" required><br>
+    <select name="type" required>
+        <option value="video">فيديو</option>
+        <option value="pdf">مذكرة PDF</option>
+        <option value="link">رابط</option>
+    </select><br>
+    <input type="file" name="file"><br>
+    <input type="text" name="url" placeholder="رابط (اختياري)"><br>
+    <button type="submit">رفع المحتوى</button>
+    </form>
+    """)
+
+@app.route("/view_content")
+@login_required
+def view_content():
+    contents = Content.query.all()
+    body = "<h3>المحتوى</h3><section>"
+    for c in contents:
+        body += f"<h4>{c.title}</h4>"
+        if c.type=="video" and c.filename:
+            body += f'<video controls src="/uploads/{c.filename}"></video>'
+        elif c.type=="pdf" and c.filename:
+            body += f'<a href="/uploads/{c.filename}" target="_blank">تحميل PDF</a>'
+        elif c.type=="link" and c.url:
+            body += f'<a href="{c.url}" target="_blank">رابط خارجي</a>'
+    body += "</section>"
+    return render_template_string(BASE_HTML, title="المحتوى", body=body)
+
+@app.route("/uploads/<filename>")
+@login_required
+def uploaded_file(filename):
+    return send_from_directory(app.config['UPLOAD_FOLDER'], filename)
+
+# ---- حضور ----
+@app.route("/attendance", methods=["GET","POST"])
+@login_required
+def attendance():
+    if current_user.__class__.__name__ != "Teacher":
+        return "غير مسموح"
+    students = Student.query.all()
+    if request.method=="POST":
+        for s in students:
+            present = request.form.get(f"present_{s.id}")=="on"
+            att = Attendance(student_id=s.id, present=present)
+            db.session.add(att)
+        db.session.commit()
+        flash("تم تسجيل الحضور لجميع الطلاب!")
+        # إرسال WhatsApp لكل طالب
+        for s in students:
+            msg = f"مرحباً {s.full_name}, تم تسجيل حضورك اليوم."
+            if s.phone:
+                try:
+                    pywhatkit.sendwhatmsg_instantly(f"+{s
